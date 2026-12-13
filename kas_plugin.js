@@ -9,7 +9,7 @@
   'use strict';
 
   if (window.kas_plugin_loaded) return;
-  var OU_VERSION = '2.2.2';
+  var OU_VERSION = '2.2.3';
   var OU_DEFAULT = 'https://beta.mitsu.tv/api/';
   var OU_FILMIX = 'http://wtch.ch/';
   var OU_BWA = 'https://api.bwa.ad/';
@@ -171,6 +171,7 @@
   function ouBwaStreams(json, voice) {
     var groups = [];
     (json && Array.isArray(json.streams) ? json.streams : []).forEach(function (stream) {
+      if (!stream) return;
       var url = ouUrl(stream.url, OU_BWA);
       if (!url || (stream.kind && stream.kind !== 'hls' && stream.kind !== 'mp4')) return;
       var name = stream.voice || 'Оригинал';
@@ -283,7 +284,9 @@
   }
   function ouSortItems(sources, names, selected) {
     return names.map(function (id) {
-      return {title: ouEscape(sources[id].name || id), source: id, selected: id === selected};
+      var item = {title: ouEscape(sources[id].name || id), source: id, selected: id === selected};
+      if (sources[id].unchecked) item.subtitle = 'Не удалось проверить';
+      return item;
     });
   }
 
@@ -670,6 +673,7 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
     var destroyed = false;
     var requestEpoch = 0;
     var lastRequestedUrl;
+    var lastRchAttempt;
     var catalogEpoch = 0;
     var catalogScan = {stopped: false};
     var catalogRequests = [];
@@ -731,6 +735,37 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
       return cancel;
     }
 
+    // Some native transports never call either callback after a network failure.
+    function readCatalog(url, timeout, done, silent) {
+      var request = new Network();
+      var finished = false;
+      var stop = function () { request.clear(); };
+      function finish(data, error, abort) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        var index = catalogRequests.indexOf(cancel);
+        if (index !== -1) catalogRequests.splice(index, 1);
+        if (abort) {
+          try { stop(); } catch (e) {}
+        }
+        done(data, error);
+      }
+      function cancel() { finish(null, {cancelled: true}, true); }
+      function receive(data) { finish(data); }
+      function fail(error) { finish(null, error); }
+      var timer = setTimeout(function () {
+        finish(null, {msg: 'Источник не ответил вовремя.'}, true);
+      }, timeout);
+      catalogRequests.push(cancel);
+      try {
+        if (silent) {
+          request.timeout(timeout);
+          request.silent(url, receive, fail, false, silent);
+        } else stop = requestOnline(request, url, receive, fail, timeout);
+      } catch (error) { finish(null, error, true); }
+    }
+
     this.initialize = function() {
       var _this = this;
       var initialEpoch = catalogEpoch;
@@ -787,13 +822,11 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
 		  balanser = object.balanser;
 		  filter_sources = [];
 
-		  return network["native"](account(object.url.replace('rjson=','nojson=')), this.parse.bind(this), function(){
-			  files.render().find('.torrent-filter').remove();
-			  _this.empty();
-		  }, false, {
-            dataType: 'text',
-			headers: addHeaders()
-		  });
+          return readCatalog(object.url.replace('rjson=', 'nojson='), 10000, function (data, error) {
+            if (destroyed || initialEpoch !== catalogEpoch) return;
+            if (data == null) return _this.doesNotAnswer(error);
+            _this.parse(data);
+          });
 	  }
       this.createSource().then(function(json) {
         if (destroyed || initialEpoch !== catalogEpoch) return [];
@@ -809,15 +842,29 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
         }
         _this.search();
       })["catch"](function(e) {
-        _this.noConnectToServer(e);
+        if (!destroyed && initialEpoch === catalogEpoch) _this.noConnectToServer(e);
       });
     };
     this.rch = function(json, noreset) {
-      var _this2 = this;
-	  rchRun(json, function() {
-        if (!noreset) _this2.find();
-        else noreset();
-	  });
+      if (noreset) return rchRun(json, noreset);
+      if (lastRchAttempt && lastRchAttempt === lastRequestedUrl) return this.doesNotAnswer({msg: 'Источник не завершил подключение.'});
+      lastRchAttempt = lastRequestedUrl;
+      var self = this, epoch = requestEpoch;
+      function finish(connected) {
+        if (timer === null) return;
+        clearTimeout(timer);
+        timer = null;
+        var index = catalogRequests.indexOf(cancel);
+        if (index !== -1) catalogRequests.splice(index, 1);
+        if (destroyed || epoch !== requestEpoch) return;
+        if (connected) self.find();
+        else self.doesNotAnswer({msg: 'Источник не ответил при подключении. Выберите другой источник.'});
+      }
+      function cancel() { finish(false); }
+      var timer = setTimeout(cancel, 8000);
+      catalogRequests.push(cancel);
+      try { rchRun(json, function () { finish(true); }); }
+      catch (error) { finish(false); }
     };
     this.externalids = function() {
       return new Promise(function(resolve, reject) {
@@ -835,8 +882,7 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
           var base = ouSourceBase(source);
           if (base === OU_BWA) base = OU_BASE === OU_BWA ? OU_DEFAULT : OU_BASE;
           var url = base + 'externalids?' + query.join('&');
-          network.timeout(10000);
-          network.silent(account(url), function(json) {
+          readCatalog(account(url), 2500, function(json) {
             if (typeof json === 'string') {
               try { json = JSON.parse(json); } catch (e) { json = null; }
             }
@@ -848,11 +894,9 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
               });
             }
             idsResolved = true; resolve();
-          }, function() {
-            idsResolved = true; resolve();
-          }, false, {
+          }, {
               headers: addHeaders(url)
-		  });
+          });
         } else resolve();
       });
     };
@@ -868,7 +912,7 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
       var from = this.getChoice();
       if (from.voice_name && balanser_name !== 'kas_aniliberty' && balanser !== 'kas_aniliberty') to.voice_name = from.voice_name;
       this.saveChoice(to, balanser_name);
-      Lampa.Activity.replace({kasReuseSources: true});
+      Lampa.Activity.replace({kasReuseSources: true, lampac_custom_select: balanser_name});
     };
     this.requestParams = function(url) {
       var query = [];
@@ -924,6 +968,7 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
           sources[name] = {
             url: j.url,
             name: j.name || name,
+            unchecked: !!j.unchecked,
             show: typeof j.show == 'undefined' ? true : j.show
           };
         });
@@ -938,6 +983,9 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
           if (balanser === 'zetflixdb' && sources.zetflix) balanser = 'zetflix';
           if (!sources[balanser]) balanser = filter_sources[0];
           if (!sources[balanser].show && !object.lampac_custom_select) balanser = filter_sources[0];
+          if (sources[balanser].unchecked && object.lampac_custom_select !== balanser) {
+            balanser = filter_sources.find(function (id) { return !sources[id].unchecked; }) || balanser;
+          }
           source = sources[balanser].url;
           Lampa.Storage.set('kas_active_balanser', balanser);
           resolve(json);
@@ -951,18 +999,18 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
       // Keep Filmix and AniLiberty available even if discovery is slow.
       if (OU_BASE === OU_DEFAULT) return this.startSource(ouDefaultSources());
       return new Promise(function (resolve) {
-        network.timeout(10000);
-        network.silent(account(self.requestParams(OU_BASE + 'lite/events')), function (json) {
-          if (destroyed) return;
+        var url = self.requestParams(OU_BASE + 'lite/events');
+        readCatalog(account(url), 3000, function (json, error) {
+          if (destroyed || (error && error.cancelled)) return resolve([]);
+          if (json == null) {
+            Lampa.Noty.show('Бэкенд не ответил. Попробуем AniLiberty.');
+            return self.startSource(ouLocalSources()).then(resolve);
+          }
           if (!Array.isArray(json)) {
             Lampa.Noty.show(json && json.accsdb ? 'Бэкенд требует авторизацию. Доступны независимые источники.' : 'Бэкенд не вернул список источников.');
           }
           self.startSource(ouPreferredSources(json)).then(resolve);
-        }, function () {
-          if (destroyed) return;
-          Lampa.Noty.show('Бэкенд недоступен. Попробуем AniLiberty.');
-          self.startSource(ouLocalSources()).then(resolve);
-        });
+        }, {headers: addHeaders(url)});
       });
     };
     // Independent requests prevent one provider from cancelling another. Both
@@ -977,67 +1025,73 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
     };
     this.catalogFetch = function(url, done) {
       if (Object.prototype.hasOwnProperty.call(catalogPages, url)) return done(catalogPages[url]);
-      var request = new Network(), finished = false;
-      function finish(data) {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timer);
-        var index = catalogRequests.indexOf(cancel);
-        if (index >= 0) catalogRequests.splice(index, 1);
+      readCatalog(url, 6000, function (data, error) {
         if (data != null) catalogPages[url] = data;
-        done(data);
-      }
-      function cancel() { cancelRequest(); finish(null); }
-      var timer = setTimeout(cancel, 9000);
-      catalogRequests.push(cancel);
-      var cancelRequest = requestOnline(request, url, finish, function () { finish(null); }, 8500);
+        done(data, error);
+      });
     };
     this.probeSource = function(row, done) {
       var self = this, epoch = catalogEpoch, count = 0, scan = catalogScan;
       var root = row.url === 'kas:anime' ? OU_ANI + 'app/search/releases?query=' + encodeURIComponent(object.clarification ? object.search : object.movie.title || object.movie.name || '') : this.requestParams(row.url);
       var visited = {};
       function inspect(url, depth, complete) {
-        if (destroyed || scan.stopped || epoch !== catalogEpoch) return complete(false);
-        if (visited[url] || count >= 7 || depth > 3) return complete(false);
+        if (destroyed || scan.stopped || epoch !== catalogEpoch) return complete('unchecked');
+        if (visited[url] || count >= 7 || depth > 3) return complete('unchecked');
         visited[url] = true; count++;
-        self.catalogFetch(url, function (data) {
-          if (destroyed || scan.stopped || epoch !== catalogEpoch || data == null) return complete(false);
-          var json = typeof data === 'object' ? data : Lampa.Arrays.decodeJson(data, {});
-          if (!json || json.accsdb || json.rch || json.error) return complete(false);
-          if (row.url.indexOf(OU_BWA) === 0) return complete(ouBwaStreams(json).length > 0);
+        self.catalogFetch(url, function (data, error) {
+          if (destroyed || scan.stopped || epoch !== catalogEpoch) return complete('unchecked');
+          if (data == null) return complete(error && (error.status === 404 || error.status === 410) ? 'empty' : 'unchecked');
+          var json = typeof data === 'object' ? data : Lampa.Arrays.decodeJson(data, null);
+          if (json && (json.accsdb || json.rch || json.error || json.msg)) return complete('unchecked');
+          if (row.url.indexOf(OU_BWA) === 0) {
+            if (!json || !Array.isArray(json.streams)) return complete('unchecked');
+            return complete(ouBwaStreams(json).length ? 'available' : 'empty');
+          }
           if (row.url === 'kas:anime') {
-            if (!Array.isArray(json)) return complete(ouAnimeVideos(json).length > 0);
+            if (!Array.isArray(json)) {
+              if (!json || !Array.isArray(json.episodes)) return complete('unchecked');
+              return complete(ouAnimeVideos(json).length ? 'available' : 'empty');
+            }
             var releases = json.filter(function (item) { return item && /^\d+$/.test(String(item.id)) && ouMatches(item, object.movie, object.clarification && object.search); });
             catalogPages[root] = releases;
-            return next(releases.map(function (item) { return OU_ANI + 'anime/releases/' + item.id; }), depth, complete);
+            return next(releases.map(function (item) { return OU_ANI + 'anime/releases/' + item.id; }), depth, 'empty', complete);
           }
           var items = self.parseJsonDate(data, '.videos__item', ouSourceBase(row.url));
-          if (items.some(function (item) { return (item.method === 'play' || item.method === 'call') && !!item.url; })) return complete(true);
+          if (items.some(function (item) { return (item.method === 'play' || item.method === 'call') && !!item.url; })) return complete('available');
           var links = items.filter(function (item) {
             return item.method === 'link' && item.url && (!item.similar || ouMatches(item, object.movie, object.clarification && object.search));
           });
+          // Blank responses and valid lists without a match are conclusive.
+          // An unexpected response, such as a server error page, is not.
+          var empty = (typeof data === 'string' && !data.trim()) || items.length ||
+            (typeof data === 'string' && /videos__line/.test(data)) || (json && !Object.keys(json).length);
+          if (!links.length) return complete(empty ? 'empty' : 'unchecked');
           if (items.some(function (item) { return item.similar; })) catalogPages[url] = self.catalogHtml(links);
-          next(links.map(function (item) { return item.url; }), depth, complete);
+          next(links.map(function (item) { return item.url; }), depth, 'empty', complete);
         });
       }
-      function next(urls, depth, complete) {
-        if (!urls.length) return complete(false);
+      function next(urls, depth, result, complete) {
+        if (!urls.length || scan.stopped) return complete(result);
         inspect(urls.shift(), depth + 1, function (found) {
-          if (found) complete(true); else next(urls, depth, complete);
+          if (found === 'available') complete(found);
+          else next(urls, depth, found === 'unchecked' ? found : result, complete);
         });
       }
       inspect(root, 0, function (found) {
-        if (destroyed || scan.stopped || epoch !== catalogEpoch) return done(false);
+        if (destroyed || scan.stopped || epoch !== catalogEpoch) return done(found);
         // ID-based anime catalogs frequently omit a second cour. Discover only
         // explicitly numbered parts of this title, never arbitrary search hits.
         if (row.balanser !== 'kodik' || !object.movie.name || object.clarification || row.url.indexOf(OU_FILMIX) !== 0) return done(found);
         var title = String(object.movie.name).split(':')[0].trim();
-        self.catalogFetch(row.url + '?title=' + encodeURIComponent(title) + '&clarification=1', function (data) {
-          if (destroyed || scan.stopped || epoch !== catalogEpoch) return done(false);
+        self.catalogFetch(row.url + '?title=' + encodeURIComponent(title) + '&clarification=1', function (data, error) {
+          if (destroyed || scan.stopped || epoch !== catalogEpoch) return done(found);
           var parts = ouKodikParts(self.parseJsonDate(data || '', '.videos__item', OU_FILMIX), object.movie);
           if (Object.keys(parts).some(function (key) { return parts[key].length > 1; })) kodikParts = parts;
-          if (found || !Object.keys(parts).length) return done(found);
-          inspect(parts[Object.keys(parts)[0]][0].url, 0, done);
+          if (found === 'available') return done(found);
+          if (!Object.keys(parts).length) return done(data == null && (!error || error.status !== 404) ? 'unchecked' : found);
+          inspect(parts[Object.keys(parts)[0]][0].url, 0, function (status) {
+            done(status === 'empty' ? found : status);
+          });
         });
       });
     };
@@ -1070,15 +1124,21 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
       scroll.clear();
       scroll.append($('<div class="empty"><div class="empty__title">Ищем источники для этой карточки…</div></div>'));
       return new Promise(function (resolve) {
-        var cursor = 0, active = 0, finished = 0, found = {}, completed = false;
-        var deadline = setTimeout(finish, 25000);
+        var cursor = 0, active = 0, finished = 0, results = {}, completed = false;
+        var deadline = setTimeout(finish, 10000);
         function finish() {
           if (completed) return;
           completed = true; scan.stopped = true; clearTimeout(deadline);
           // Bound the entire scan, including providers with many empty folders.
           catalogRequests.slice().forEach(function (cancel) { cancel(); });
           if (destroyed || epoch !== catalogEpoch) return resolve([]);
-          var available = candidates.filter(function (row) { return found[row.balanser]; });
+          var available = candidates.filter(function (row) { return results[row.balanser] === 'available'; });
+          candidates.forEach(function (row) {
+            var status = results[row.balanser];
+            if (!status || status === 'unchecked') {
+              available.push({balanser: row.balanser, name: row.name, url: row.url, show: row.show, unchecked: true});
+            }
+          });
           ouCatalogCache = ouCatalogCache.filter(function (entry) { return entry.key !== catalogKey && Date.now() - entry.time < 120000; }).slice(-7);
           ouCatalogCache.push({key: catalogKey, time: Date.now(), rows: available, pages: catalogPages, parts: kodikParts});
           Promise.resolve(apply(available)).then(resolve);
@@ -1086,10 +1146,10 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
         function pump() {
           if (completed) return;
           if (destroyed || epoch !== catalogEpoch || finished === candidates.length) return finish();
-          while (active < 3 && cursor < candidates.length) {
+          while (active < 4 && cursor < candidates.length) {
             (function (row) {
               active++;
-              self.probeSource(row, function (ok) { found[row.balanser] = ok; active--; finished++; pump(); });
+              self.probeSource(row, function (status) { results[row.balanser] = status; active--; finished++; pump(); });
             })(candidates[cursor++]);
           }
         }
@@ -1117,7 +1177,6 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
       var match = /^kas:anime\/(\d+)$/.exec(url);
       var query = object.clarification ? object.search : object.movie.title || object.movie.name || object.movie.original_title || object.movie.original_name;
       var path = match ? 'anime/releases/' + match[1] : 'app/search/releases?query=' + encodeURIComponent(query || '');
-      network.timeout(15000);
       var receive = function (json) {
         if (typeof json === 'string') json = Lampa.Arrays.decodeJson(json, null);
         if (destroyed || epoch !== requestEpoch) return;
@@ -1140,9 +1199,11 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
         }
       };
       if (Object.prototype.hasOwnProperty.call(catalogPages, OU_ANI + path)) return receive(catalogPages[OU_ANI + path]);
-      network.silent(OU_ANI + path, receive, function () {
-        if (!destroyed && epoch === requestEpoch) self.doesNotAnswer({msg: 'AniLiberty недоступна: проверьте интернет или повторите запрос позже.'});
-      });
+      readCatalog(OU_ANI + path, 10000, function (data) {
+        if (destroyed || epoch !== requestEpoch) return;
+        if (data == null) return self.doesNotAnswer({msg: 'AniLiberty не ответила. Повторите запрос или выберите другой источник.'});
+        receive(data);
+      }, {});
     };
     /**
      * Подготовка
@@ -1153,10 +1214,23 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
     /**
      * Начать поиск
      */
-    this.search = function() { //this.loading(true)
+    this.search = function() {
       this.filter({
         source: filter_sources
       }, this.getChoice());
+      if (sources[balanser] && sources[balanser].unchecked) {
+        if (object.lampac_custom_select !== balanser) {
+          return this.doesNotAnswer({
+            unchecked: true,
+            msg: 'Не удалось проверить источники. Выберите источник, чтобы попробовать открыть его.'
+          });
+        }
+        // A manual retry of an unchecked source must make a fresh request.
+        catalogPages = {};
+      }
+      scroll.clear();
+      scroll.body().append(Lampa.Template.get('lampac_content_loading'));
+      this.loading(false);
       this.find();
     };
     this.find = function() {
@@ -1190,11 +1264,11 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
       if (Object.prototype.hasOwnProperty.call(catalogPages, url)) return this.parse(catalogPages[url]);
       number_of_requests++;
       if (number_of_requests < 10) {
-        requestOnline(network, url, function (data) {
-          if (!destroyed && epoch === requestEpoch) self.parse(data);
-        }, function (error) {
-          if (!destroyed && epoch === requestEpoch) self.doesNotAnswer(error);
-        }, 35000);
+        readCatalog(url, 10000, function (data, error) {
+          if (destroyed || epoch !== requestEpoch) return;
+          if (data == null) return self.doesNotAnswer(error);
+          self.parse(data);
+        });
         clearTimeout(number_of_requests_timer);
         number_of_requests_timer = setTimeout(function() {
           number_of_requests = 0;
@@ -1599,12 +1673,11 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
     this.parse = function(str) {
       var json = Lampa.Arrays.isObject(str) ? str : Lampa.Arrays.decodeJson(str, {});
       json = json || {};
-      if (Array.isArray(json.streams)) return this.parseBwa(json);
-      if (json.error) return this.doesNotAnswer({msg: json.error});
-      if (Lampa.Arrays.isObject(str) && str.rch) json = str;
-      if (json.accsdb) return this.doesNotAnswer(json);
-      if (json.rch) return this.rch(json);
       try {
+        if (Array.isArray(json.streams)) return this.parseBwa(json);
+        if (json.error) return this.doesNotAnswer({msg: json.error});
+        if (json.accsdb) return this.doesNotAnswer(json);
+        if (json.rch) return this.rch(json);
         var items = this.parseJsonDate(str, '.videos__item');
         var buttons = this.parseJsonDate(str, '.videos__button');
         if (items.length == 1 && items[0].method == 'link' && !items[0].similar) {
@@ -1789,6 +1862,7 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
      */
     this.reset = function() {
       requestEpoch++;
+      lastRchAttempt = '';
       this.cancelCatalog();
       last = false;
       network.clear();
@@ -1867,19 +1941,20 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
       filter.chosen('sort', sources[balanser] ? [sources[balanser].name] : []);
     };
     this.getEpisodes = function(season, call) {
-      var episodes = [];
-	  var tmdb_id = object.movie.id;
-	  if (['cub', 'tmdb'].indexOf(object.movie.source || 'tmdb') == -1)
+      var tmdb_id = object.movie.id;
+      if (['cub', 'tmdb'].indexOf(object.movie.source || 'tmdb') == -1)
         tmdb_id = object.movie.tmdb_id;
-      if (balanser !== 'kas_aniliberty' && typeof tmdb_id == 'number' && object.movie.name) {
-		  Lampa.Api.sources.tmdb.get('tv/' + tmdb_id + '/season/' + season, {}, function(data){
-			  episodes = data.episodes || [];
-
-			  call(episodes);
-		  }, function(){
-			  call(episodes);
-		  })
-      } else call(episodes);
+      if (balanser === 'kas_aniliberty' || typeof tmdb_id !== 'number' || !object.movie.name) return call([]);
+      var finished = false;
+      function done(data) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        call(data && Array.isArray(data.episodes) ? data.episodes : []);
+      }
+      var timer = setTimeout(done, 2500);
+      try { Lampa.Api.sources.tmdb.get('tv/' + tmdb_id + '/season/' + season, {}, done, function () { done(); }); }
+      catch (error) { done(); }
     };
     this.watched = function(set) {
       var file_id = Lampa.Utils.hash(object.movie.number_of_seasons ? object.movie.original_name : object.movie.original_title);
@@ -2245,10 +2320,10 @@ window.rch_nws[hostkey].Registry = function RchRegistry(client, startConnection)
       html.find('.online-empty__title').text(message);
       html.find('.online-empty__time').text(er && er.accsdb
         ? 'Этот сервер требует авторизацию. Выберите другой источник или бэкенд в настройках Kas plugin.'
-        : er && er.catalog ? 'Пустые и не ответившие источники скрыты. Можно повторить проверку или уточнить название через поиск.' : 'Повторите запрос или выберите другой источник.');
+        : er && er.catalog ? 'Можно повторить проверку или уточнить название через поиск.' : 'Повторите запрос или выберите другой источник.');
       html.find('.online-empty__templates').remove();
       html.find('.cancel').text('Повторить').on('hover:enter', function() {
-        if (er && er.catalog) return self.refreshSources();
+        if (er && (er.catalog || er.unchecked)) return self.refreshSources();
         self.reset();
         if (retryUrl) self.request(retryUrl);
         else self.search();

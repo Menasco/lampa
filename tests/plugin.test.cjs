@@ -68,18 +68,19 @@ function htmlHarness(saved, movie) {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-test('card discovery excludes empty, unrelated and failed providers, follows seasons, reuses catalog and removes old selection', async () => {
+test('card discovery hides empty and unrelated providers, follows seasons and keeps a failed provider unchecked', async () => {
   const h = htmlHarness({kas_balanser: 'empty'});
   const rows = ['empty', 'found', 'unrelated', 'down'].map(balanser => ({balanser, name: balanser, url: 'https://example.com/' + balanser}));
   await h.component.startSource(rows);
   const pending = h.component.checkSources(rows);
-  assert.equal(h.calls.length, 3, 'bounded concurrency');
+  assert.equal(h.calls.length, 4);
   h.calls[0].ok('');
   h.calls[2].ok(catalogRow({method: 'link', similar: true, title: 'Другая картина', year: 1999, url: 'https://example.com/wrong'}));
   h.calls[3].fail({status: 503});
   h.calls[1].ok(catalogRow({method: 'link', url: 'https://example.com/season'}, '1 сезон'));
   h.calls[4].ok(catalogRow({method: 'call', url: 'https://example.com/video'}, 'Серия 1'));
-  assert.deepEqual(plain((await pending).map(row => row.balanser)), ['found']);
+  const available = await pending;
+  assert.deepEqual(plain(available.map(row => [row.balanser, !!row.unchecked])), [['found', false], ['down', true]]);
   assert.equal(h.storage.kas_active_balanser, 'found');
   let parsed;
   h.component.parse = data => parsed = data;
@@ -88,17 +89,22 @@ test('card discovery excludes empty, unrelated and failed providers, follows sea
   assert.equal(h.calls.length, 5, 'selected catalog was not fetched again');
   const other = new h.api.component({kasReuseSources: true, movie: {id: 603, title: 'Матрица', original_title: 'The Matrix', release_date: '1999-03-30', imdb_id: 'tt0133093', kinopoisk_id: 301}});
   other.activity = {loader() {}, toggle() {}};
-  assert.equal((await other.checkSources(rows)).length, 1);
+  assert.equal((await other.checkSources(rows))[1].unchecked, true);
   assert.equal(h.calls.length, 5, 'switching sources reuses card-specific discovery');
   const reopened = new h.api.component({movie: {id: 603, title: 'Матрица', original_title: 'The Matrix', release_date: '1999-03-30', imdb_id: 'tt0133093', kinopoisk_id: 301}});
   reopened.activity = {loader() {}, toggle() {}};
   const reopenedPending = reopened.checkSources(rows);
-  assert.equal(h.calls.length, 8, 'reopening the same card checks availability again');
-  reopened.destroy(); await reopenedPending;
+  assert.equal(h.calls.length, 9, 'reopening the same card checks availability again');
+  h.calls[5].ok('');
+  h.calls[6].ok(catalogRow({method: 'play', url: 'https://cdn.example/verified.mp4'}));
+  h.calls[7].ok('');
+  h.calls[8].ok(catalogRow({method: 'play', url: 'https://cdn.example/recovered.mp4'}));
+  assert.deepEqual(plain((await reopenedPending).map(row => [row.balanser, !!row.unchecked])), [['found', false], ['down', false]]);
+  reopened.destroy();
   const different = new h.api.component({movie: {id: 129, title: 'Унесённые призраками'}});
   different.activity = {loader() {}, toggle() {}};
   const newPending = different.checkSources(rows);
-  assert.equal(h.calls.length, 11, 'another card must be checked separately');
+  assert.equal(h.calls.length, 13, 'another card must be checked separately');
   different.destroy(); await newPending;
   h.component.destroy(); other.destroy();
 });
@@ -106,28 +112,88 @@ test('card discovery excludes empty, unrelated and failed providers, follows sea
 test('closing or refreshing discovery stops its queue and stale responses cannot restore sources', async () => {
   for (const action of ['reset', 'destroy']) {
     const h = htmlHarness();
-    const rows = ['a','b','c','d'].map(balanser => ({balanser, url: 'https://example.com/' + balanser}));
+    const rows = ['a','b','c','d','e'].map(balanser => ({balanser, url: 'https://example.com/' + balanser}));
     const pending = h.component.checkSources(rows);
     h.component[action]();
     h.calls.forEach(call => call.ok(catalogRow({method: 'play', url: 'https://cdn.example/video.mp4'})));
     assert.deepEqual(plain(await pending), []);
-    assert.equal(h.calls.length, 3);
+    assert.equal(h.calls.length, 4);
     assert.equal(h.storage.kas_active_balanser, undefined);
   }
 });
 
-test('the overall discovery deadline retains confirmed sources and stops further folder probes', async () => {
+test('the overall discovery deadline retains unresponsive and queued providers, and hides a confirmed empty catalog', async () => {
   const h = htmlHarness();
   let deadline;
-  h.context.setTimeout = (callback, ms) => ms === 25000 ? (deadline = callback, null) : setTimeout(callback, ms);
-  const rows = ['ready','slow','also-slow','queued'].map(balanser=>({balanser,url:'https://example.com/'+balanser}));
+  h.context.setTimeout = (callback, ms) => ms === 10000 ? (deadline = callback, null) : setTimeout(callback, ms);
+  const rows = ['ready','slow','also-slow','empty','queued','waiting','not-started'].map(balanser=>({balanser,url:'https://example.com/'+balanser}));
   const pending = h.component.checkSources(rows);
   h.calls[0].ok(catalogRow({method:'play',url:'https://cdn.example/ready.mp4'}));
   h.calls[1].ok(catalogRow({method:'link',url:'https://example.com/folder'},'1 сезон'));
+  h.calls[3].ok('');
   const count = h.calls.length;
+  assert.ok(!h.calls.some(call => call.url.includes('not-started')));
   deadline();
-  assert.deepEqual(plain((await pending).map(row=>row.balanser)),['ready']);
+  assert.deepEqual(plain((await pending).map(row=>[row.balanser, !!row.unchecked])),[
+    ['ready', false], ['slow', true], ['also-slow', true], ['queued', true], ['waiting', true], ['not-started', true]
+  ]);
   assert.equal(h.calls.length,count,'timed out folders must not continue requesting more pages');
+  h.component.destroy();
+});
+
+test('Spirited Away opens with source choices when external IDs and all catalog transports hang', async () => {
+  const h = htmlHarness({}, {id:129,title:'Унесённые призраками',original_title:'千と千尋の神隠し',release_date:'2001-07-20'});
+  const timers = new Map();
+  let nextTimer = 0, loader, choices;
+  h.context.setTimeout = (callback, delay) => { timers.set(++nextTimer, {callback, delay}); return nextTimer; };
+  h.context.clearTimeout = id => timers.delete(id);
+  const runTimer = delay => {
+    const [id, entry] = [...timers].find(([, entry]) => entry.delay === delay);
+    timers.delete(id);
+    entry.callback();
+  };
+  const filter = h.fields.get('root');
+  filter.set = (kind, items) => { if (kind === 'sort') choices = items; };
+  h.component.activity.loader = value => { loader = value; };
+  h.component.initialize();
+  await tick();
+  assert.match(h.calls[0].url, /externalids/);
+  runTimer(2500);
+  await tick();
+  assert.equal(h.calls.length, 5);
+  assert.equal(loader, true);
+  runTimer(10000);
+  await tick();
+  assert.equal(loader, false);
+  assert.equal(h.calls.length, 5, 'does not auto-open a source that timed out');
+  assert.ok(choices.length > 4);
+  assert.ok(choices.every(item => item.subtitle === 'Не удалось проверить'));
+  assert.match(h.fields.get('.online-empty__title').value, /Выберите источник/);
+  assert.ok(h.fields.get('.change').events['hover:enter']);
+  h.component.destroy();
+});
+
+test('an unchecked saved source does not prevent opening a confirmed candidate', async () => {
+  const h = htmlHarness({kas_balanser:'slow'});
+  const rows = ['slow', 'ready'].map(balanser => ({balanser, url:'https://example.com/'+balanser}));
+  const pending = h.component.checkSources(rows);
+  h.calls[0].fail({status:503});
+  h.calls[1].ok(catalogRow({method:'play',url:'https://cdn.example/video.mp4'}));
+  await pending;
+  assert.equal(h.storage.kas_active_balanser, 'ready');
+  const other = new h.api.component({
+    kasReuseSources: true, lampac_custom_select: 'slow',
+    movie: {id:603, title:'Матрица', original_title:'The Matrix', release_date:'1999-03-30', imdb_id:'tt0133093', kinopoisk_id:301}
+  });
+  other.activity = {loader() {}, toggle() {}};
+  h.storage.kas_balanser = 'slow';
+  await other.checkSources(rows);
+  assert.equal(h.storage.kas_active_balanser, 'slow');
+  other.search();
+  await tick();
+  assert.equal(h.calls.length, 3);
+  assert.match(h.calls[2].url, /^https:\/\/example.com\/slow\?/);
+  other.destroy();
   h.component.destroy();
 });
 
@@ -148,6 +214,7 @@ test('source titles ignore historical statistics and retain configured order', (
   const items = h.api.ouSortItems({a:{name:'Kodik'},b:{name:'Kinotochka'}}, ['a','b'],'a');
   assert.deepEqual(plain(items.map(x => x.title)), ['Kodik','Kinotochka']);
   assert.equal(items[0].selected, true);
+  assert.equal(items[0].subtitle, undefined);
   assert.doesNotMatch(source, /ou_stats_v2_|ouWatchPlayback|ouBadge/);
 });
 
@@ -173,7 +240,7 @@ test('manual refresh invalidates negative results and discovers a recovered prov
   const rows = [{balanser:'recovered',name:'Recovered',url:'https://example.com/catalog'}];
   const pending = h.component.checkSources(rows);
   h.calls[0].fail({status:503});
-  assert.equal((await pending).length,0);
+  assert.equal((await pending)[0].unchecked,true);
   let found = false;
   h.component.search = () => found = true;
   h.component.refreshSources();
@@ -507,7 +574,7 @@ test('full plugin registers alongside Lampac and duplicate loading is harmless',
   vm.runInNewContext(source, h.context);
   assert.equal(registered, 1);
   assert.equal(settings, 1);
-  assert.equal(h.Lampa.Manifest.plugins.version, '2.2.2');
+  assert.equal(h.Lampa.Manifest.plugins.version, '2.2.3');
   // Lampa Params.update treats a non-string values field as a lookup table.
   // Opening Settings crashed here when input registration omitted values.
   const input = registeredSettings.find(param => param.name === 'ou_backend');
